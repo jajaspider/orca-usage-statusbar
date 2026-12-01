@@ -13,6 +13,11 @@ import {
   type ProviderSnapshot,
   type UsageSnapshot
 } from './usage'
+import {
+  startUsageWebServer,
+  type UsageWebServerHandle,
+  type WebViewInfo
+} from './web-server'
 import './protocol'
 
 const execFileAsync = promisify(execFile)
@@ -27,6 +32,9 @@ export interface UsageFetcherDeps {
   openPanel: () => Promise<void>
   now?: () => Date
   pollIntervalMs?: number
+  enableWebServer?: boolean
+  webHost?: string
+  webPort?: number
 }
 
 function resolveExecutable(name: string, windowsFallbackSegments: string[]): string {
@@ -120,6 +128,7 @@ async function runOpenPanel(): Promise<void> {
 }
 
 let activeTimer: ReturnType<typeof setInterval> | null = null
+let activeWebServer: UsageWebServerHandle | null = null
 
 export function createActivator(deps?: Partial<UsageFetcherDeps>) {
   const fetchAgy = deps?.fetchAgy ?? runAgyUsage
@@ -127,10 +136,15 @@ export function createActivator(deps?: Partial<UsageFetcherDeps>) {
   const openPanel = deps?.openPanel ?? runOpenPanel
   const getNow = deps?.now ?? (() => new Date())
   const pollIntervalMs = deps?.pollIntervalMs ?? POLL_INTERVAL_MS
+  const enableWebServer = deps?.enableWebServer ?? true
 
-  return function activate(orca: OrcaWorkerApi): void {
+  return async function activate(orca: OrcaWorkerApi): Promise<void> {
     let latestSnapshot: UsageSnapshot | null = null
     let inFlight: Promise<UsageSnapshot> | null = null
+
+    function currentWebView(): WebViewInfo | null {
+      return activeWebServer ? activeWebServer.getInfo() : null
+    }
 
     async function applySnapshot(snapshot: UsageSnapshot): Promise<void> {
       const updates = snapshotToStatusBarUpdates(snapshot)
@@ -149,7 +163,7 @@ export function createActivator(deps?: Partial<UsageFetcherDeps>) {
             })
         )
       )
-      orca.panels.post('usage.updated', { snapshot })
+      orca.panels.post('usage.updated', { snapshot, webView: currentWebView() })
     }
 
     async function refreshAll(): Promise<UsageSnapshot> {
@@ -193,14 +207,18 @@ export function createActivator(deps?: Partial<UsageFetcherDeps>) {
       return inFlight
     }
 
+    async function getOrFetchSnapshot(): Promise<UsageSnapshot> {
+      return latestSnapshot ?? (await refreshAll())
+    }
+
     orca.panels.handle('usage.get', async () => {
-      const snapshot = latestSnapshot ?? (await refreshAll())
-      return { snapshot }
+      const snapshot = await getOrFetchSnapshot()
+      return { snapshot, webView: currentWebView() }
     })
 
     orca.panels.handle('usage.refresh', async () => {
       const snapshot = await refreshAll()
-      return { snapshot }
+      return { snapshot, webView: currentWebView() }
     })
 
     orca.commands.register('usage.openPanel', async () => {
@@ -223,6 +241,21 @@ export function createActivator(deps?: Partial<UsageFetcherDeps>) {
       activeTimer = null
     }
 
+    if (activeWebServer) {
+      await activeWebServer.close()
+      activeWebServer = null
+    }
+
+    if (enableWebServer) {
+      activeWebServer = await startUsageWebServer({
+        host: deps?.webHost,
+        port: deps?.webPort,
+        getSnapshot: getOrFetchSnapshot,
+        refreshSnapshot: refreshAll,
+        log: (msg) => orca.log(msg)
+      })
+    }
+
     if (pollIntervalMs > 0) {
       activeTimer = setInterval(() => {
         void refreshAll()
@@ -235,9 +268,14 @@ export function createActivator(deps?: Partial<UsageFetcherDeps>) {
 
 export default createActivator()
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
   if (activeTimer) {
     clearInterval(activeTimer)
     activeTimer = null
+  }
+  if (activeWebServer) {
+    const srv = activeWebServer
+    activeWebServer = null
+    await srv.close()
   }
 }

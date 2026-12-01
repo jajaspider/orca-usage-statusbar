@@ -104,6 +104,7 @@ test('worker broadcasts unified tooltip to all 3 items, handles panel requests, 
 
   const activate = createActivator({
     pollIntervalMs: 0,
+    enableWebServer: false,
     now: () => new Date('2026-12-01T14:20:00Z'),
     openPanel: async () => {
       openedCount += 1

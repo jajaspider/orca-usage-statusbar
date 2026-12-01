@@ -56,12 +56,19 @@ function makeSampleSnapshot() {
 test('renders AGY, Codex, and Claude cards with progress meters and refresh button', async () => {
   const initial = makeSampleSnapshot()
   let refreshCalls = 0
+  const sampleWebView = {
+    enabled: true,
+    host: '0.0.0.0',
+    port: 47832,
+    urls: [{ label: 'Local / Orca Port', url: 'http://127.0.0.1:47832' }],
+    error: null
+  }
   const host = mockHost({
     requests: {
-      'usage.get': { snapshot: initial },
+      'usage.get': { snapshot: initial, webView: sampleWebView },
       'usage.refresh': () => {
         refreshCalls += 1
-        return { snapshot: initial }
+        return { snapshot: initial, webView: sampleWebView }
       }
     }
   })
@@ -73,6 +80,7 @@ test('renders AGY, Codex, and Claude cards with progress meters and refresh butt
   assert.ok(view.find({ text: /Claude/ }))
   assert.ok(view.find({ text: /69%/ }))
   assert.ok(view.find({ text: /51%/ }))
+  assert.ok(view.find({ text: /모바일 웹 카드 뷰/ }))
 
   await view.press({ text: '새로고침' })
   assert.equal(refreshCalls, 1)

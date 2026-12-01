@@ -51,12 +51,20 @@ const snapshot = buildUsageSnapshot(
   now
 )
 
+const webView = {
+  enabled: true,
+  host: '0.0.0.0',
+  port: 47832,
+  urls: [{ label: 'Local / Orca Port', url: 'http://127.0.0.1:47832' }],
+  error: null
+}
+
 export default [
   {
     name: 'default',
     requests: {
-      'usage.get': { snapshot },
-      'usage.refresh': { snapshot }
+      'usage.get': { snapshot, webView },
+      'usage.refresh': { snapshot, webView }
     }
   }
 ]

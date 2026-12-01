@@ -6,6 +6,7 @@ import {
   Callout,
   Card,
   Heading,
+  KeyValue,
   plugin,
   Progress,
   read,
@@ -18,9 +19,11 @@ import {
   type PanelContext
 } from 'orca'
 import type { ProviderSnapshot, UsageMeter, UsageSnapshot } from './usage'
+import type { WebViewInfo } from './web-server'
 import './protocol'
 
 const snapshotAtom = atom<UsageSnapshot | null>(null)
+const webViewAtom = atom<WebViewInfo | null>(null)
 const refreshingAtom = atom<boolean>(false)
 const errorAtom = atom<string | null>(null)
 
@@ -31,6 +34,7 @@ async function requestRefresh(): Promise<void> {
   try {
     const res = await plugin.request('usage.refresh')
     set(snapshotAtom, res.snapshot)
+    set(webViewAtom, res.webView)
   } catch (err) {
     set(errorAtom, err instanceof Error ? err.message : String(err))
   } finally {
@@ -42,6 +46,7 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('usage.updated', (payload) => {
       set(snapshotAtom, payload.snapshot)
+      set(webViewAtom, payload.webView)
       set(errorAtom, null)
     })
   )
@@ -50,6 +55,7 @@ export function setup(ctx: PanelContext): void {
     .request('usage.get')
     .then((res) => {
       set(snapshotAtom, res.snapshot)
+      set(webViewAtom, res.webView)
     })
     .catch((err) => {
       set(errorAtom, err instanceof Error ? err.message : String(err))
@@ -137,8 +143,37 @@ function ProviderCard(props: { provider: ProviderSnapshot }) {
   )
 }
 
+function MobileWebViewCard(props: { webView: WebViewInfo }) {
+  const { webView } = props
+  return (
+    <Card title="모바일 웹 카드 뷰">
+      <Stack gap="sm">
+        {webView.enabled ? (
+          <>
+            <KeyValue
+              items={webView.urls.map((u) => ({
+                label: u.label,
+                value: u.url,
+                code: true
+              }))}
+            />
+            <Text size="xs" muted>
+              모바일 브라우저(Tailscale · 같은 Wi-Fi) 또는 Orca 포트 포워딩으로 열면 카드 대시보드를 볼 수 있습니다.
+            </Text>
+          </>
+        ) : (
+          <Callout tone="warning">
+            <Text size="xs">{webView.error || '모바일 웹 서버를 시작하지 못했습니다.'}</Text>
+          </Callout>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
 export default function UsageDashboardPanel() {
   const snapshot = read(snapshotAtom)
+  const webView = read(webViewAtom)
   const refreshing = read(refreshingAtom)
   const err = read(errorAtom)
 
@@ -182,6 +217,7 @@ export default function UsageDashboardPanel() {
           <ProviderCard provider={snapshot.agy} />
           <ProviderCard provider={snapshot.codex} />
           <ProviderCard provider={snapshot.claude} />
+          {webView ? <MobileWebViewCard webView={webView} /> : null}
         </Stack>
       )}
     </Stack>
