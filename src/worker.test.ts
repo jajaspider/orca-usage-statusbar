@@ -1,10 +1,10 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { formatAgyUpdate, formatOrcaProviderUpdate } from './usage'
+import { buildAgySnapshot, buildOrcaProviderSnapshot, buildUsageSnapshot } from './usage'
 import { createActivator, deactivate } from './worker'
 
-test('formats AGY remaining quotas for Gemini and Claude/GPT', () => {
+test('builds unified snapshot with AGY groups and combined tooltip', () => {
   const now = new Date('2026-12-01T14:20:00Z')
-  const item = formatAgyUpdate(
+  const agy = buildAgySnapshot(
     {
       status: 'SUCCESS',
       command: {
@@ -33,32 +33,54 @@ test('formats AGY remaining quotas for Gemini and Claude/GPT', () => {
     now
   )
 
-  assert.equal(item.id, 'agy')
-  assert.equal(item.text, 'AGY 5h 76% · W 93%')
-  assert.equal(item.tone, 'neutral')
-  assert.equal(item.visible, true)
-  assert.ok(item.tooltip.includes('Gemini: 5h 76%'))
-  assert.ok(item.tooltip.includes('Claude/GPT: 5h 100%'))
-})
-
-test('shows warning and danger tones when remaining quota is low', () => {
-  const now = new Date('2026-12-01T14:20:00Z')
-  const warn = formatOrcaProviderUpdate(
+  const codex = buildOrcaProviderSnapshot(
     'codex',
     'Codex',
     {
       status: 'ok',
       planType: 'team',
-      session: { usedPercent: 80, resetDescription: '(수) 오전 3:44' },
+      session: { usedPercent: 33, resetDescription: '(수) 오전 3:44' },
       weekly: { usedPercent: 27, resetDescription: '(월) 오후 2:13' }
     },
-    null,
-    now
+    null
   )
-  assert.equal(warn.text, 'Codex 5h 20% · W 73%')
+
+  const claude = buildOrcaProviderSnapshot(
+    'claude',
+    'Claude',
+    {
+      status: 'unavailable',
+      error: 'No subscription plan'
+    },
+    null
+  )
+
+  const snapshot = buildUsageSnapshot(codex, claude, agy, now)
+
+  assert.equal(agy.compactText, 'AGY 5h 76% · W 93%')
+  assert.equal(agy.groups?.length, 2)
+  assert.equal(codex.compactText, 'Codex 5h 67% · W 73%')
+  assert.equal(claude.compactText, 'Claude -')
+  assert.ok(snapshot.combinedTooltip.includes('Codex 67%/73%'))
+  assert.ok(snapshot.combinedTooltip.includes('Claude -'))
+  assert.ok(snapshot.combinedTooltip.includes('AGY G 76%/93%'))
+})
+
+test('shows warning and danger tones when remaining quota is low', () => {
+  const warn = buildOrcaProviderSnapshot(
+    'codex',
+    'Codex',
+    {
+      status: 'ok',
+      session: { usedPercent: 80 },
+      weekly: { usedPercent: 27 }
+    },
+    null
+  )
+  assert.equal(warn.compactText, 'Codex 5h 20% · W 73%')
   assert.equal(warn.tone, 'warning')
 
-  const danger = formatOrcaProviderUpdate(
+  const danger = buildOrcaProviderSnapshot(
     'claude',
     'Claude',
     {
@@ -66,14 +88,14 @@ test('shows warning and danger tones when remaining quota is low', () => {
       session: { usedPercent: 95 },
       weekly: { usedPercent: 40 }
     },
-    null,
-    now
+    null
   )
-  assert.equal(danger.text, 'Claude 5h 5% · W 60%')
+  assert.equal(danger.compactText, 'Claude 5h 5% · W 60%')
   assert.equal(danger.tone, 'danger')
 })
 
-test('worker updates codex, claude, and agy status bar items on refresh command', async () => {
+test('worker broadcasts unified tooltip to all 3 items, handles panel requests, and opens panel on click', async () => {
+  let openedCount = 0
   const host = mockHost({
     results: {
       'statusBar.update': { ok: true }
@@ -83,6 +105,9 @@ test('worker updates codex, claude, and agy status bar items on refresh command'
   const activate = createActivator({
     pollIntervalMs: 0,
     now: () => new Date('2026-12-01T14:20:00Z'),
+    openPanel: async () => {
+      openedCount += 1
+    },
     fetchAgy: async () => ({
       command: {
         data: {
@@ -118,17 +143,28 @@ test('worker updates codex, claude, and agy status bar items on refresh command'
   })
 
   const worker = await mountWorker({ default: activate, deactivate }, { host })
-  const summary = await worker.command('usage.refresh')
+  const summary = await worker.command('usage.openPanel')
 
+  assert.equal(openedCount, 1)
   assert.equal(summary, 'Codex 5h 67% · W 73% | Claude - | AGY 5h 76% · W 93%')
+
   const updates = host.callsOf('statusBar.update') as Record<string, unknown>[]
   const latestById = new Map<string, Record<string, unknown>>()
   for (const u of updates) {
     latestById.set(String(u.id), u)
   }
-  assert.equal(latestById.get('codex')?.text, 'Codex 5h 67% · W 73%')
-  assert.equal(latestById.get('claude')?.text, 'Claude -')
-  assert.equal(latestById.get('agy')?.text, 'AGY 5h 76% · W 93%')
+
+  const codexTip = String(latestById.get('codex')?.tooltip ?? '')
+  const claudeTip = String(latestById.get('claude')?.tooltip ?? '')
+  const agyTip = String(latestById.get('agy')?.tooltip ?? '')
+  assert.equal(codexTip, claudeTip)
+  assert.equal(claudeTip, agyTip)
+  assert.ok(agyTip.includes('Codex 67%/73%'))
+  assert.ok(agyTip.includes('AGY G 76%/93%'))
+
+  const got = (await worker.request('usage.get')) as { snapshot: { summaryLine: string } }
+  assert.equal(got.snapshot.summaryLine, 'Codex 5h 67% · W 73% | Claude - | AGY 5h 76% · W 93%')
+  assert.ok(worker.posts.some((p) => p.event === 'usage.updated'))
   assert.deepEqual(host.refusals, [])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()

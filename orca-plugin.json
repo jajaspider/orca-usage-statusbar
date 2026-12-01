@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "usage-statusbar",
   "name": "Usage Status Bar (Codex · Claude · AGY)",
-  "version": "0.1.0",
-  "description": "Displays remaining Codex, Claude, and Antigravity (agy) usage limits in Orca's bottom status bar.",
+  "version": "0.2.0",
+  "description": "Displays remaining Codex, Claude, and Antigravity (agy) usage limits in Orca's bottom status bar with a card dashboard panel.",
   "license": "MIT",
   "repository": "https://github.com/jajaspider/orca-usage-statusbar",
   "engines": {
@@ -13,7 +13,20 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
+    "panels": [
+      {
+        "id": "usage-dashboard",
+        "title": "Usage Limits",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
     "commands": [
+      {
+        "id": "usage.openPanel",
+        "title": "Open Usage Limits Cards (Codex · Claude · AGY)"
+      },
       {
         "id": "usage.refresh",
         "title": "Refresh Codex / Claude / AGY Usage"
@@ -24,22 +37,22 @@
         "id": "codex",
         "icon": "gauge",
         "text": "Codex …",
-        "tooltip": "Codex 남은 한도 불러오는 중… (클릭: 새로고침)",
-        "command": "usage.refresh"
+        "tooltip": "Codex · Claude · AGY 한도 불러오는 중… (클릭: 카드 열기)",
+        "command": "usage.openPanel"
       },
       {
         "id": "claude",
         "icon": "bot",
         "text": "Claude …",
-        "tooltip": "Claude 남은 한도 불러오는 중… (클릭: 새로고침)",
-        "command": "usage.refresh"
+        "tooltip": "Codex · Claude · AGY 한도 불러오는 중… (클릭: 카드 열기)",
+        "command": "usage.openPanel"
       },
       {
         "id": "agy",
         "icon": "zap",
         "text": "AGY …",
-        "tooltip": "Antigravity 남은 한도 불러오는 중… (클릭: 새로고침)",
-        "command": "usage.refresh"
+        "tooltip": "Codex · Claude · AGY 한도 불러오는 중… (클릭: 카드 열기)",
+        "command": "usage.openPanel"
       }
     ]
   }

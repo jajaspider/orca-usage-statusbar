@@ -4,20 +4,27 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
-  formatAgyUpdate,
-  formatOrcaProviderUpdate,
+  buildAgySnapshot,
+  buildOrcaProviderSnapshot,
+  buildUsageSnapshot,
+  snapshotToStatusBarUpdates,
   type AgyUsagePayload,
   type OrcaAccountListPayload,
-  type StatusBarItemUpdate
+  type ProviderSnapshot,
+  type UsageSnapshot
 } from './usage'
+import './protocol'
 
 const execFileAsync = promisify(execFile)
 const POLL_INTERVAL_MS = 3 * 60 * 1000
 const CLI_TIMEOUT_MS = 25_000
+const PANEL_ID = 'usage-dashboard'
+const PLUGIN_ID_SUFFIX = '.usage-statusbar'
 
 export interface UsageFetcherDeps {
   fetchAgy: () => Promise<AgyUsagePayload>
   fetchOrcaAccounts: () => Promise<OrcaAccountListPayload>
+  openPanel: () => Promise<void>
   now?: () => Date
   pollIntervalMs?: number
 }
@@ -33,6 +40,10 @@ function resolveExecutable(name: string, windowsFallbackSegments: string[]): str
     }
   }
   return name
+}
+
+function getOrcaBin(): string {
+  return resolveExecutable('orca', ['Programs', 'orca', 'resources', 'bin', 'orca.exe'])
 }
 
 function parseJsonOutput<T>(stdout: string): T {
@@ -65,8 +76,7 @@ async function runAgyUsage(): Promise<AgyUsagePayload> {
 }
 
 async function runOrcaAccountList(): Promise<OrcaAccountListPayload> {
-  const orcaBin = resolveExecutable('orca', ['Programs', 'orca', 'resources', 'bin', 'orca.exe'])
-  const { stdout } = await execFileAsync(orcaBin, ['account', 'list', '--json'], {
+  const { stdout } = await execFileAsync(getOrcaBin(), ['account', 'list', '--json'], {
     timeout: CLI_TIMEOUT_MS,
     windowsHide: true,
     maxBuffer: 2 * 1024 * 1024
@@ -74,20 +84,58 @@ async function runOrcaAccountList(): Promise<OrcaAccountListPayload> {
   return parseJsonOutput<OrcaAccountListPayload>(stdout)
 }
 
+let cachedPluginKey: string | null = null
+
+async function resolveOwnPluginKey(): Promise<string> {
+  if (cachedPluginKey) return cachedPluginKey
+  try {
+    const { stdout } = await execFileAsync(getOrcaBin(), ['plugin', 'list', '--json'], {
+      timeout: 10_000,
+      windowsHide: true,
+      maxBuffer: 1024 * 1024
+    })
+    const parsed = parseJsonOutput<{
+      result?: { plugins?: { pluginKey?: string; status?: string }[] }
+    }>(stdout)
+    const plugins = parsed.result?.plugins ?? []
+    const match =
+      plugins.find((p) => p.pluginKey?.endsWith(PLUGIN_ID_SUFFIX) && p.status === 'running') ??
+      plugins.find((p) => p.pluginKey?.endsWith(PLUGIN_ID_SUFFIX))
+    if (match?.pluginKey) {
+      cachedPluginKey = match.pluginKey
+      return cachedPluginKey
+    }
+  } catch {
+    // Fall back to default local key below.
+  }
+  return 'local.usage-statusbar'
+}
+
+async function runOpenPanel(): Promise<void> {
+  const pluginKey = await resolveOwnPluginKey()
+  await execFileAsync(getOrcaBin(), ['plugin', 'open', pluginKey, '--panel', PANEL_ID], {
+    timeout: 10_000,
+    windowsHide: true
+  })
+}
+
 let activeTimer: ReturnType<typeof setInterval> | null = null
 
 export function createActivator(deps?: Partial<UsageFetcherDeps>) {
   const fetchAgy = deps?.fetchAgy ?? runAgyUsage
   const fetchOrcaAccounts = deps?.fetchOrcaAccounts ?? runOrcaAccountList
+  const openPanel = deps?.openPanel ?? runOpenPanel
   const getNow = deps?.now ?? (() => new Date())
   const pollIntervalMs = deps?.pollIntervalMs ?? POLL_INTERVAL_MS
 
   return function activate(orca: OrcaWorkerApi): void {
-    let inFlight: Promise<string> | null = null
+    let latestSnapshot: UsageSnapshot | null = null
+    let inFlight: Promise<UsageSnapshot> | null = null
 
-    async function applyUpdates(items: StatusBarItemUpdate[]): Promise<void> {
+    async function applySnapshot(snapshot: UsageSnapshot): Promise<void> {
+      const updates = snapshotToStatusBarUpdates(snapshot)
       await Promise.all(
-        items.map((item) =>
+        updates.map((item) =>
           orca.host
             .call('statusBar.update', {
               id: item.id,
@@ -101,9 +149,10 @@ export function createActivator(deps?: Partial<UsageFetcherDeps>) {
             })
         )
       )
+      orca.panels.post('usage.updated', { snapshot })
     }
 
-    async function refreshAll(): Promise<string> {
+    async function refreshAll(): Promise<UsageSnapshot> {
       if (inFlight) return inFlight
 
       inFlight = (async () => {
@@ -114,28 +163,29 @@ export function createActivator(deps?: Partial<UsageFetcherDeps>) {
 
         const now = getNow()
 
-        const agyItem =
+        const agy: ProviderSnapshot =
           agyResult.status === 'fulfilled'
-            ? formatAgyUpdate(agyResult.value, null, now)
-            : formatAgyUpdate(null, errorToMessage(agyResult.reason), now)
+            ? buildAgySnapshot(agyResult.value, null, now)
+            : buildAgySnapshot(null, errorToMessage(agyResult.reason), now)
 
-        let codexItem: StatusBarItemUpdate
-        let claudeItem: StatusBarItemUpdate
+        let codex: ProviderSnapshot
+        let claude: ProviderSnapshot
 
         if (orcaResult.status === 'fulfilled') {
           const limits = orcaResult.value?.result?.rateLimits
-          codexItem = formatOrcaProviderUpdate('codex', 'Codex', limits?.codex, null, now)
-          claudeItem = formatOrcaProviderUpdate('claude', 'Claude', limits?.claude, null, now)
+          codex = buildOrcaProviderSnapshot('codex', 'Codex', limits?.codex, null)
+          claude = buildOrcaProviderSnapshot('claude', 'Claude', limits?.claude, null)
         } else {
           const msg = errorToMessage(orcaResult.reason)
-          codexItem = formatOrcaProviderUpdate('codex', 'Codex', null, msg, now)
-          claudeItem = formatOrcaProviderUpdate('claude', 'Claude', null, msg, now)
+          codex = buildOrcaProviderSnapshot('codex', 'Codex', null, msg)
+          claude = buildOrcaProviderSnapshot('claude', 'Claude', null, msg)
         }
 
-        await applyUpdates([codexItem, claudeItem, agyItem])
-        const summary = `${codexItem.text} | ${claudeItem.text} | ${agyItem.text}`
-        orca.log(`refreshed: ${summary}`)
-        return summary
+        const snapshot = buildUsageSnapshot(codex, claude, agy, now)
+        latestSnapshot = snapshot
+        await applySnapshot(snapshot)
+        orca.log(`refreshed: ${snapshot.summaryLine}`)
+        return snapshot
       })().finally(() => {
         inFlight = null
       })
@@ -143,8 +193,29 @@ export function createActivator(deps?: Partial<UsageFetcherDeps>) {
       return inFlight
     }
 
+    orca.panels.handle('usage.get', async () => {
+      const snapshot = latestSnapshot ?? (await refreshAll())
+      return { snapshot }
+    })
+
+    orca.panels.handle('usage.refresh', async () => {
+      const snapshot = await refreshAll()
+      return { snapshot }
+    })
+
+    orca.commands.register('usage.openPanel', async () => {
+      try {
+        await openPanel()
+      } catch (err) {
+        orca.log(`openPanel failed: ${errorToMessage(err)}`)
+      }
+      const snapshot = await refreshAll()
+      return snapshot.summaryLine
+    })
+
     orca.commands.register('usage.refresh', async () => {
-      return await refreshAll()
+      const snapshot = await refreshAll()
+      return snapshot.summaryLine
     })
 
     if (activeTimer) {

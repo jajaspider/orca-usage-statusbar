@@ -8,6 +8,41 @@ export interface StatusBarItemUpdate {
   visible: boolean
 }
 
+export interface UsageMeter {
+  label: string
+  remainingPercent: number
+  tone: StatusTone
+  resetText: string | null
+}
+
+export interface AgyGroupSnapshot {
+  name: string
+  meters: UsageMeter[]
+}
+
+export interface ProviderSnapshot {
+  id: 'codex' | 'claude' | 'agy'
+  name: string
+  status: 'ok' | 'unavailable' | 'error'
+  planType: string | null
+  error: string | null
+  compactText: string
+  shortSummary: string
+  tone: StatusTone
+  meters: UsageMeter[]
+  groups?: AgyGroupSnapshot[]
+}
+
+export interface UsageSnapshot {
+  updatedAt: number
+  updatedClock: string
+  codex: ProviderSnapshot
+  claude: ProviderSnapshot
+  agy: ProviderSnapshot
+  combinedTooltip: string
+  summaryLine: string
+}
+
 export interface AgyBucket {
   id?: string
   name?: string
@@ -84,6 +119,13 @@ export function pickTone(remainingPercents: number[]): StatusTone {
   return 'neutral'
 }
 
+export function pickMeterTone(remainingPercent: number): StatusTone {
+  if (remainingPercent <= 10) return 'danger'
+  if (remainingPercent <= 25) return 'warning'
+  if (remainingPercent >= 70) return 'success'
+  return 'accent'
+}
+
 export function formatClock(now: Date): string {
   const hh = String(now.getHours()).padStart(2, '0')
   const mm = String(now.getMinutes()).padStart(2, '0')
@@ -118,29 +160,32 @@ function bucketPercent(bucket: AgyBucket | undefined): number | null {
   return clampPercent(bucket.remaining_fraction * 100)
 }
 
-export function formatAgyUpdate(
+export function buildAgySnapshot(
   payload: AgyUsagePayload | null,
   errorMessage: string | null,
   now: Date
-): StatusBarItemUpdate {
-  const clock = formatClock(now)
+): ProviderSnapshot {
   if (errorMessage || !payload) {
     const reason = errorMessage || '응답 없음'
     return {
       id: 'agy',
-      text: 'AGY !',
+      name: 'Antigravity (AGY)',
+      status: 'error',
+      planType: null,
+      error: reason,
+      compactText: 'AGY !',
+      shortSummary: 'AGY 오류',
       tone: 'warning',
-      tooltip: clampText(`AGY 한도 조회 실패: ${reason} (${clock}) · 클릭: 새로고침`, MAX_TOOLTIP_LENGTH),
-      visible: true
+      meters: [],
+      groups: []
     }
   }
 
-  const groups = payload.command?.data?.groups ?? []
-  const geminiGroup =
-    groups.find((g) => /gemini/i.test(g.name ?? '')) ?? groups[0]
+  const rawGroups = payload.command?.data?.groups ?? []
+  const geminiGroup = rawGroups.find((g) => /gemini/i.test(g.name ?? '')) ?? rawGroups[0]
   const thirdPartyGroup =
-    groups.find((g) => /claude|gpt/i.test(g.name ?? '')) ??
-    (groups.length > 1 ? groups[1] : undefined)
+    rawGroups.find((g) => /claude|gpt/i.test(g.name ?? '')) ??
+    (rawGroups.length > 1 ? rawGroups[1] : undefined)
 
   const g5h = bucketPercent(findBucket(geminiGroup, '5h'))
   const gW = bucketPercent(findBucket(geminiGroup, 'weekly'))
@@ -151,17 +196,65 @@ export function formatAgyUpdate(
   if (allPercents.length === 0) {
     return {
       id: 'agy',
-      text: 'AGY -',
+      name: 'Antigravity (AGY)',
+      status: 'unavailable',
+      planType: null,
+      error: '한도 데이터 없음',
+      compactText: 'AGY -',
+      shortSummary: 'AGY -',
       tone: 'neutral',
-      tooltip: clampText(`AGY 한도 데이터 없음 (${clock}) · 클릭: 새로고침`, MAX_TOOLTIP_LENGTH),
-      visible: true
+      meters: [],
+      groups: []
+    }
+  }
+
+  const nowMs = now.getTime()
+  const groups: AgyGroupSnapshot[] = []
+
+  const buildGroupMeters = (group: AgyGroup | undefined): UsageMeter[] => {
+    if (!group) return []
+    const meters: UsageMeter[] = []
+    const b5h = findBucket(group, '5h')
+    const p5h = bucketPercent(b5h)
+    if (p5h !== null) {
+      meters.push({
+        label: '5시간 한도',
+        remainingPercent: p5h,
+        tone: pickMeterTone(p5h),
+        resetText: formatResetRemaining(b5h?.reset_time, nowMs)
+      })
+    }
+    const bW = findBucket(group, 'weekly')
+    const pW = bucketPercent(bW)
+    if (pW !== null) {
+      meters.push({
+        label: '주간 한도',
+        remainingPercent: pW,
+        tone: pickMeterTone(pW),
+        resetText: formatResetRemaining(bW?.reset_time, nowMs)
+      })
+    }
+    return meters
+  }
+
+  if (geminiGroup) {
+    const meters = buildGroupMeters(geminiGroup)
+    if (meters.length > 0) {
+      groups.push({ name: 'Gemini Models', meters })
+    }
+  }
+
+  if (thirdPartyGroup) {
+    const meters = buildGroupMeters(thirdPartyGroup)
+    if (meters.length > 0) {
+      groups.push({ name: 'Claude & GPT Models', meters })
     }
   }
 
   const thirdPartyUsed = (c5h !== null && c5h < 100) || (cW !== null && cW < 100)
-  let text: string
+  let compactText: string
   if (thirdPartyUsed && g5h !== null && gW !== null && c5h !== null && cW !== null) {
-    text = `AGY G ${g5h}%/${gW}% · C ${c5h}%/${cW}%`
+    compactText = `AGY G ${g5h}%/${gW}% · C ${c5h}%/${cW}%`
   } else {
     const parts: string[] = []
     if (g5h !== null) parts.push(`5h ${g5h}%`)
@@ -170,36 +263,25 @@ export function formatAgyUpdate(
       if (c5h !== null) parts.push(`5h ${c5h}%`)
       if (cW !== null) parts.push(`W ${cW}%`)
     }
-    text = `AGY ${parts.join(' · ')}`
+    compactText = `AGY ${parts.join(' · ')}`
   }
 
-  const nowMs = now.getTime()
-  const lines: string[] = [`AGY 남은 한도 (${clock}) · 클릭: 새로고침`]
-
-  if (geminiGroup) {
-    const g5hReset = formatResetRemaining(findBucket(geminiGroup, '5h')?.reset_time, nowMs)
-    const gWReset = formatResetRemaining(findBucket(geminiGroup, 'weekly')?.reset_time, nowMs)
-    const segs: string[] = []
-    if (g5h !== null) segs.push(`5h ${g5h}%${g5hReset ? ` (${g5hReset})` : ''}`)
-    if (gW !== null) segs.push(`주간 ${gW}%${gWReset ? ` (${gWReset})` : ''}`)
-    if (segs.length > 0) lines.push(`Gemini: ${segs.join(' · ')}`)
-  }
-
-  if (thirdPartyGroup) {
-    const c5hReset = formatResetRemaining(findBucket(thirdPartyGroup, '5h')?.reset_time, nowMs)
-    const cWReset = formatResetRemaining(findBucket(thirdPartyGroup, 'weekly')?.reset_time, nowMs)
-    const segs: string[] = []
-    if (c5h !== null) segs.push(`5h ${c5h}%${c5hReset ? ` (${c5hReset})` : ''}`)
-    if (cW !== null) segs.push(`주간 ${cW}%${cWReset ? ` (${cWReset})` : ''}`)
-    if (segs.length > 0) lines.push(`Claude/GPT: ${segs.join(' · ')}`)
-  }
+  const shortParts: string[] = []
+  if (g5h !== null && gW !== null) shortParts.push(`G ${g5h}%/${gW}%`)
+  else if (g5h !== null) shortParts.push(`G ${g5h}%`)
+  if (c5h !== null && cW !== null) shortParts.push(`C ${c5h}%/${cW}%`)
 
   return {
     id: 'agy',
-    text: clampText(text, MAX_TEXT_LENGTH),
+    name: 'Antigravity (AGY)',
+    status: 'ok',
+    planType: null,
+    error: null,
+    compactText: clampText(compactText, MAX_TEXT_LENGTH),
+    shortSummary: `AGY ${shortParts.join(' · ') || '-'}`,
     tone: pickTone(allPercents),
-    tooltip: clampText(lines.join('\n'), MAX_TOOLTIP_LENGTH),
-    visible: true
+    meters: groups.flatMap((g) => g.meters),
+    groups
   }
 }
 
@@ -210,22 +292,23 @@ function windowRemaining(win: OrcaRateLimitWindow | null | undefined): number | 
   return clampPercent(100 - win.usedPercent)
 }
 
-export function formatOrcaProviderUpdate(
+export function buildOrcaProviderSnapshot(
   id: 'codex' | 'claude',
   label: string,
   provider: OrcaProviderRateLimit | null | undefined,
-  errorMessage: string | null,
-  now: Date
-): StatusBarItemUpdate {
-  const clock = formatClock(now)
-
+  errorMessage: string | null
+): ProviderSnapshot {
   if (errorMessage) {
     return {
       id,
-      text: `${label} !`,
+      name: label,
+      status: 'error',
+      planType: null,
+      error: errorMessage,
+      compactText: `${label} !`,
+      shortSummary: `${label} 오류`,
       tone: 'warning',
-      tooltip: clampText(`${label} 한도 조회 실패: ${errorMessage} (${clock}) · 클릭: 새로고침`, MAX_TOOLTIP_LENGTH),
-      visible: true
+      meters: []
     }
   }
 
@@ -235,14 +318,43 @@ export function formatOrcaProviderUpdate(
   const percents = [sRem, wRem, mRem].filter((v): v is number => v !== null)
 
   if (!provider || (provider.status !== 'ok' && percents.length === 0)) {
-    const detail = provider?.error ? ` (${provider.error})` : ''
     return {
       id,
-      text: `${label} -`,
+      name: label,
+      status: 'unavailable',
+      planType: provider?.planType ?? null,
+      error: provider?.error ?? '구독 플랜 미연결',
+      compactText: `${label} -`,
+      shortSummary: `${label} -`,
       tone: 'neutral',
-      tooltip: clampText(`${label} 남은 한도: 미연결${detail} · ${clock} · 클릭: 새로고침`, MAX_TOOLTIP_LENGTH),
-      visible: true
+      meters: []
     }
+  }
+
+  const meters: UsageMeter[] = []
+  if (sRem !== null) {
+    meters.push({
+      label: '5시간 한도',
+      remainingPercent: sRem,
+      tone: pickMeterTone(sRem),
+      resetText: provider.session?.resetDescription ?? null
+    })
+  }
+  if (wRem !== null) {
+    meters.push({
+      label: '주간 한도',
+      remainingPercent: wRem,
+      tone: pickMeterTone(wRem),
+      resetText: provider.weekly?.resetDescription ?? null
+    })
+  }
+  if (mRem !== null) {
+    meters.push({
+      label: '월간 한도',
+      remainingPercent: mRem,
+      tone: pickMeterTone(mRem),
+      resetText: provider.monthly?.resetDescription ?? null
+    })
   }
 
   const parts: string[] = []
@@ -250,26 +362,57 @@ export function formatOrcaProviderUpdate(
   if (wRem !== null) parts.push(`W ${wRem}%`)
   if (sRem === null && wRem === null && mRem !== null) parts.push(`M ${mRem}%`)
 
-  const planSuffix = provider.planType ? ` [${provider.planType}]` : ''
-  const lines: string[] = [`${label} 남은 한도${planSuffix} (${clock}) · 클릭: 새로고침`]
-  if (sRem !== null) {
-    const reset = provider.session?.resetDescription ? ` (리셋: ${provider.session.resetDescription})` : ''
-    lines.push(`5h: ${sRem}%${reset}`)
-  }
-  if (wRem !== null) {
-    const reset = provider.weekly?.resetDescription ? ` (리셋: ${provider.weekly.resetDescription})` : ''
-    lines.push(`주간: ${wRem}%${reset}`)
-  }
-  if (mRem !== null) {
-    const reset = provider.monthly?.resetDescription ? ` (리셋: ${provider.monthly.resetDescription})` : ''
-    lines.push(`월간: ${mRem}%${reset}`)
-  }
+  const shortNums = [sRem, wRem].filter((v): v is number => v !== null).map((v) => `${v}%`)
+  const shortSummary =
+    shortNums.length > 0
+      ? `${label} ${shortNums.join('/')}`
+      : mRem !== null
+        ? `${label} M ${mRem}%`
+        : `${label} -`
 
   return {
     id,
-    text: clampText(`${label} ${parts.join(' · ')}`, MAX_TEXT_LENGTH),
+    name: label,
+    status: 'ok',
+    planType: provider.planType ?? null,
+    error: null,
+    compactText: clampText(`${label} ${parts.join(' · ')}`, MAX_TEXT_LENGTH),
+    shortSummary,
     tone: pickTone(percents),
-    tooltip: clampText(lines.join('\n'), MAX_TOOLTIP_LENGTH),
-    visible: true
+    meters
   }
+}
+
+export function buildUsageSnapshot(
+  codex: ProviderSnapshot,
+  claude: ProviderSnapshot,
+  agy: ProviderSnapshot,
+  now: Date
+): UsageSnapshot {
+  const updatedClock = formatClock(now)
+  const combinedTooltip = clampText(
+    `${codex.shortSummary}  |  ${claude.shortSummary}  |  ${agy.shortSummary}  (${updatedClock} · 클릭: 카드 열기)`,
+    MAX_TOOLTIP_LENGTH
+  )
+  const summaryLine = `${codex.compactText} | ${claude.compactText} | ${agy.compactText}`
+  return {
+    updatedAt: now.getTime(),
+    updatedClock,
+    codex,
+    claude,
+    agy,
+    combinedTooltip,
+    summaryLine
+  }
+}
+
+export function snapshotToStatusBarUpdates(snapshot: UsageSnapshot): StatusBarItemUpdate[] {
+  const providers: ProviderSnapshot[] = [snapshot.codex, snapshot.claude, snapshot.agy]
+  return providers.map((p) => ({
+    id: p.id,
+    text: p.compactText,
+    tone: p.tone,
+    tooltip: snapshot.combinedTooltip,
+    visible: true
+  }))
 }
