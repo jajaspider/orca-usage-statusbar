@@ -1,0 +1,46 @@
+{
+  "manifestVersion": 2,
+  "id": "usage-statusbar",
+  "name": "Usage Status Bar (Codex · Claude · AGY)",
+  "version": "0.1.0",
+  "description": "Displays remaining Codex, Claude, and Antigravity (agy) usage limits in Orca's bottom status bar.",
+  "license": "MIT",
+  "repository": "https://github.com/jajaspider/orca-usage-statusbar",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "commands": [
+      {
+        "id": "usage.refresh",
+        "title": "Refresh Codex / Claude / AGY Usage"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "codex",
+        "icon": "gauge",
+        "text": "Codex …",
+        "tooltip": "Codex 남은 한도 불러오는 중… (클릭: 새로고침)",
+        "command": "usage.refresh"
+      },
+      {
+        "id": "claude",
+        "icon": "bot",
+        "text": "Claude …",
+        "tooltip": "Claude 남은 한도 불러오는 중… (클릭: 새로고침)",
+        "command": "usage.refresh"
+      },
+      {
+        "id": "agy",
+        "icon": "zap",
+        "text": "AGY …",
+        "tooltip": "Antigravity 남은 한도 불러오는 중… (클릭: 새로고침)",
+        "command": "usage.refresh"
+      }
+    ]
+  }
+}
