@@ -92,7 +92,9 @@ function ProviderCard(props: { provider: ProviderSnapshot }) {
         ? provider.planType.toUpperCase()
         : '연결됨'
       : provider.status === 'error'
-        ? '조회 오류'
+        ? provider.authExpired
+          ? '인증 만료'
+          : '조회 오류'
         : '미연결'
   const statusTone =
     provider.status === 'ok'

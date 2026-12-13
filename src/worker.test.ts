@@ -1,5 +1,11 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { buildAgySnapshot, buildOrcaProviderSnapshot, buildUsageSnapshot } from './usage'
+import {
+  buildAgySnapshot,
+  buildOrcaProviderSnapshot,
+  buildUsageSnapshot,
+  codexAppServerToRateLimit,
+  isAuthFailureError
+} from './usage'
 import { createActivator, deactivate } from './worker'
 
 test('builds unified snapshot with AGY groups and combined tooltip', () => {
@@ -169,4 +175,230 @@ test('worker broadcasts unified tooltip to all 3 items, handles panel requests, 
   assert.deepEqual(host.refusals, [])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+test('recovers Codex usage via codex app-server fallback when Orca returns 401 Unauthorized', async () => {
+  const now = new Date('2026-12-13T15:00:00Z')
+  let fallbackCalls = 0
+  const host = mockHost({
+    results: {
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const activate = createActivator({
+    pollIntervalMs: 0,
+    enableWebServer: false,
+    now: () => now,
+    openPanel: async () => {},
+    fetchAgy: async () => ({
+      command: {
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                { window: '5h', remaining_fraction: 0.8 },
+                { window: 'weekly', remaining_fraction: 0.9 }
+              ]
+            }
+          ]
+        }
+      }
+    }),
+    fetchOrcaAccounts: async () => ({
+      ok: true,
+      result: {
+        codex: { activeAccountId: null },
+        rateLimits: {
+          codex: {
+            status: 'error',
+            error: 'GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized'
+          },
+          claude: {
+            status: 'unavailable',
+            error: 'No subscription plan — API key billing'
+          }
+        }
+      }
+    }),
+    fetchCodexFallback: async () => {
+      fallbackCalls += 1
+      return {
+        rateLimits: {
+          limitId: 'codex',
+          planType: 'team',
+          primary: {
+            usedPercent: 30,
+            windowDurationMins: 300,
+            resetsAt: Math.floor(now.getTime() / 1000) + 3600
+          },
+          secondary: {
+            usedPercent: 10,
+            windowDurationMins: 10080,
+            resetsAt: Math.floor(now.getTime() / 1000) + 86400 * 3
+          }
+        }
+      }
+    }
+  })
+
+  const worker = await mountWorker({ default: activate, deactivate }, { host })
+  const got = (await worker.request('usage.refresh')) as {
+    snapshot: {
+      codex: {
+        status: string
+        compactText: string
+        planType: string | null
+        meters: { label: string; remainingPercent: number; resetText: string | null }[]
+      }
+    }
+  }
+
+  assert.ok(fallbackCalls >= 1)
+  assert.equal(got.snapshot.codex.status, 'ok')
+  assert.equal(got.snapshot.codex.compactText, 'Codex 5h 70% · W 90%')
+  assert.equal(got.snapshot.codex.planType, 'team')
+  assert.equal(got.snapshot.codex.meters[0]?.resetText, '1시간 후')
+  assert.equal(got.snapshot.codex.meters[1]?.resetText, '3일 후')
+  await worker.deactivate()
+})
+
+test('surfaces actionable 401 auth-expired error when both Orca and codex fallback fail', async () => {
+  const host = mockHost({
+    results: {
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const activate = createActivator({
+    pollIntervalMs: 0,
+    enableWebServer: false,
+    now: () => new Date('2026-12-13T15:00:00Z'),
+    openPanel: async () => {},
+    fetchAgy: async () => ({
+      command: { data: { groups: [{ name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 0.9 }] }] } }
+    }),
+    fetchOrcaAccounts: async () => ({
+      ok: true,
+      result: {
+        codex: { activeAccountId: null },
+        rateLimits: {
+          codex: {
+            status: 'unavailable',
+            error: 'GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized'
+          },
+          claude: {
+            status: 'unavailable',
+            error: 'No subscription plan — API key billing'
+          }
+        }
+      }
+    }),
+    fetchCodexFallback: async () => {
+      throw new Error('GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized')
+    }
+  })
+
+  const worker = await mountWorker({ default: activate, deactivate }, { host })
+  const got = (await worker.request('usage.refresh')) as {
+    snapshot: {
+      codex: {
+        status: string
+        authExpired?: boolean
+        tone: string
+        compactText: string
+        shortSummary: string
+        error: string | null
+      }
+      claude: {
+        status: string
+        authExpired?: boolean
+      }
+    }
+  }
+
+  assert.equal(got.snapshot.codex.status, 'error')
+  assert.equal(got.snapshot.codex.authExpired, true)
+  assert.equal(got.snapshot.codex.tone, 'warning')
+  assert.equal(got.snapshot.codex.compactText, 'Codex !')
+  assert.equal(got.snapshot.codex.shortSummary, 'Codex 인증 만료')
+  assert.ok(got.snapshot.codex.error?.includes('codex logout && codex login'))
+  assert.equal(got.snapshot.claude.status, 'unavailable')
+  assert.equal(got.snapshot.claude.authExpired, undefined)
+  await worker.deactivate()
+})
+
+test('does not fall back to system codex when an Orca managed Codex account returns 401', async () => {
+  let fallbackCalls = 0
+  const host = mockHost({
+    results: {
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const activate = createActivator({
+    pollIntervalMs: 0,
+    enableWebServer: false,
+    now: () => new Date('2026-12-13T15:00:00Z'),
+    openPanel: async () => {},
+    fetchAgy: async () => ({
+      command: { data: { groups: [{ name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 0.9 }] }] } }
+    }),
+    fetchOrcaAccounts: async () => ({
+      ok: true,
+      result: {
+        codex: { activeAccountId: 'managed-acct-1' },
+        rateLimits: {
+          codex: {
+            status: 'error',
+            error: 'GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized'
+          },
+          claude: { status: 'unavailable', error: 'No subscription plan' }
+        }
+      }
+    }),
+    fetchCodexFallback: async () => {
+      fallbackCalls += 1
+      return null
+    }
+  })
+
+  const worker = await mountWorker({ default: activate, deactivate }, { host })
+  const got = (await worker.request('usage.refresh')) as {
+    snapshot: {
+      codex: { status: string; authExpired?: boolean; error: string | null }
+    }
+  }
+
+  assert.equal(fallbackCalls, 0)
+  assert.equal(got.snapshot.codex.status, 'error')
+  assert.equal(got.snapshot.codex.authExpired, true)
+  assert.ok(got.snapshot.codex.error?.includes('Orca 설정'))
+  await worker.deactivate()
+})
+
+test('classifies auth failures and maps codex app-server payloads accurately', () => {
+  assert.equal(
+    isAuthFailureError('GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized'),
+    true
+  )
+  assert.equal(isAuthFailureError('refresh_token_invalidated'), true)
+  assert.equal(isAuthFailureError('No subscription plan — API key billing'), false)
+
+  const now = new Date('2026-12-13T15:00:00Z')
+  const mapped = codexAppServerToRateLimit(
+    {
+      rateLimitsByLimitId: {
+        codex: {
+          planType: 'plus',
+          primary: { usedPercent: 45, windowDurationMins: 300, resetsAt: 1797177600 }
+        }
+      }
+    },
+    now
+  )
+  assert.equal(mapped?.status, 'ok')
+  assert.equal(mapped?.planType, 'plus')
+  assert.equal(mapped?.session?.usedPercent, 45)
 })

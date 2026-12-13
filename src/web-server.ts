@@ -354,7 +354,7 @@ export function renderMobileDashboardHtml(): string {
         badgeLabel = p.planType ? String(p.planType).toUpperCase() : '연결됨';
         badgeTone = p.tone === 'neutral' ? 'success' : toneClass(p.tone);
       } else if (p.status === 'error') {
-        badgeLabel = '조회 오류';
+        badgeLabel = p.authExpired ? '인증 만료' : '조회 오류';
         badgeTone = 'warning';
       }
 

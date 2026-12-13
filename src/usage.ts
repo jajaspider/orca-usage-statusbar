@@ -24,6 +24,7 @@ export interface ProviderSnapshot {
   id: 'codex' | 'claude' | 'agy'
   name: string
   status: 'ok' | 'unavailable' | 'error'
+  authExpired?: boolean
   planType: string | null
   error: string | null
   compactText: string
@@ -85,16 +86,45 @@ export interface OrcaProviderRateLimit {
   status?: string
   error?: string | null
   updatedAt?: number
+  usageMetadata?: {
+    attemptedAccount?: {
+      accountId?: string | null
+    } | null
+  } | null
 }
 
 export interface OrcaAccountListPayload {
   ok?: boolean
   result?: {
+    codex?: {
+      activeAccountId?: string | null
+    } | null
+    claude?: {
+      activeAccountId?: string | null
+    } | null
     rateLimits?: {
       codex?: OrcaProviderRateLimit | null
       claude?: OrcaProviderRateLimit | null
     }
   }
+}
+
+export interface CodexAppServerRateLimitWindow {
+  usedPercent?: number
+  windowDurationMins?: number
+  resetsAt?: number
+}
+
+export interface CodexAppServerRateLimitBucket {
+  limitId?: string | null
+  primary?: CodexAppServerRateLimitWindow | null
+  secondary?: CodexAppServerRateLimitWindow | null
+  planType?: string | null
+}
+
+export interface CodexAppServerRateLimitsResult {
+  rateLimits?: CodexAppServerRateLimitBucket | null
+  rateLimitsByLimitId?: Record<string, CodexAppServerRateLimitBucket | undefined> | null
 }
 
 const MAX_TEXT_LENGTH = 64
@@ -136,6 +166,12 @@ export function formatResetRemaining(resetTimeIso: string | undefined, nowMs: nu
   if (!resetTimeIso) return null
   const ms = Date.parse(resetTimeIso)
   if (!Number.isFinite(ms) || ms <= 0) return null
+  return formatResetFromEpoch(ms, nowMs)
+}
+
+export function formatResetFromEpoch(resetsAt: number | undefined, nowMs: number): string | null {
+  if (typeof resetsAt !== 'number' || !Number.isFinite(resetsAt) || resetsAt <= 0) return null
+  const ms = resetsAt < 1_000_000_000_000 ? resetsAt * 1000 : resetsAt
   const diffMin = Math.ceil((ms - nowMs) / 60_000)
   if (diffMin <= 0) return null
   if (diffMin < 60) return `${diffMin}분 후`
@@ -147,6 +183,88 @@ export function formatResetRemaining(resetTimeIso: string | undefined, nowMs: nu
   const days = Math.floor(hours / 24)
   const remHours = hours % 24
   return remHours > 0 ? `${days}일 ${remHours}시간 후` : `${days}일 후`
+}
+
+const AUTH_FAILURE_PATTERN =
+  /\b401\b|unauthorized|token[_\s-]?expired|token[_\s-]?revoked|refresh[_\s-]?token[_\s-]?(?:invalidated|expired|revoked|reused)|invalid[_\s-]?(?:issuer|token|credentials)|authentication\s+required|re-?authenticate|sign\s+in\s+again|login\s+required/i
+
+export function isAuthFailureError(message: string | null | undefined): boolean {
+  if (!message) return false
+  return AUTH_FAILURE_PATTERN.test(message)
+}
+
+export function formatAuthFailureMessage(
+  id: 'codex' | 'claude',
+  managedAccount: boolean
+): string {
+  if (id === 'codex') {
+    if (managedAccount) {
+      return 'Codex 인증이 만료되었습니다 (401 Unauthorized). Orca 설정에서 Codex 계정을 다시 로그인한 뒤 새로고침해 주세요.'
+    }
+    return 'Codex 인증이 만료되었습니다 (401 Unauthorized). 터미널에서 `codex logout && codex login` 실행 후 새로고침해 주세요.'
+  }
+  return 'Claude 인증이 만료되었습니다 (401 Unauthorized). Claude 또는 Orca 계정을 다시 로그인한 뒤 새로고침해 주세요.'
+}
+
+export function codexAppServerToRateLimit(
+  payload: CodexAppServerRateLimitsResult | null | undefined,
+  now: Date
+): OrcaProviderRateLimit | null {
+  const bucket = payload?.rateLimits ?? payload?.rateLimitsByLimitId?.codex
+  if (!bucket) return null
+
+  const nowMs = now.getTime()
+  const toWindow = (win: CodexAppServerRateLimitWindow | null | undefined): OrcaRateLimitWindow | null => {
+    if (!win || typeof win.usedPercent !== 'number' || !Number.isFinite(win.usedPercent)) {
+      return null
+    }
+    const resetsAtMs =
+      typeof win.resetsAt === 'number' && Number.isFinite(win.resetsAt) && win.resetsAt > 0
+        ? win.resetsAt < 1_000_000_000_000
+          ? win.resetsAt * 1000
+          : win.resetsAt
+        : undefined
+    return {
+      usedPercent: win.usedPercent,
+      windowMinutes: win.windowDurationMins,
+      resetsAt: resetsAtMs,
+      resetDescription: formatResetFromEpoch(resetsAtMs, nowMs) ?? undefined
+    }
+  }
+
+  let session: OrcaRateLimitWindow | null = null
+  let weekly: OrcaRateLimitWindow | null = null
+
+  const primary = toWindow(bucket.primary)
+  const secondary = toWindow(bucket.secondary)
+
+  if (primary) {
+    if ((primary.windowMinutes ?? 0) >= 6 * 24 * 60 && !secondary) {
+      weekly = primary
+    } else {
+      session = primary
+    }
+  }
+  if (secondary) {
+    if (!weekly) {
+      weekly = secondary
+    } else if (!session) {
+      session = secondary
+    }
+  }
+
+  if (!session && !weekly) return null
+
+  return {
+    provider: 'codex',
+    session,
+    weekly,
+    monthly: null,
+    planType: bucket.planType ?? null,
+    status: 'ok',
+    error: null,
+    updatedAt: nowMs
+  }
 }
 
 function findBucket(group: AgyGroup | undefined, windowName: string): AgyBucket | undefined {
@@ -292,21 +410,39 @@ function windowRemaining(win: OrcaRateLimitWindow | null | undefined): number | 
   return clampPercent(100 - win.usedPercent)
 }
 
+export interface BuildOrcaProviderOptions {
+  managedAccount?: boolean
+  now?: Date
+}
+
+export function hasUsableOrcaMeters(provider: OrcaProviderRateLimit | null | undefined): boolean {
+  if (!provider) return false
+  return (
+    windowRemaining(provider.session) !== null ||
+    windowRemaining(provider.weekly) !== null ||
+    windowRemaining(provider.monthly) !== null
+  )
+}
+
 export function buildOrcaProviderSnapshot(
   id: 'codex' | 'claude',
   label: string,
   provider: OrcaProviderRateLimit | null | undefined,
-  errorMessage: string | null
+  errorMessage: string | null,
+  options?: BuildOrcaProviderOptions
 ): ProviderSnapshot {
+  const managedAccount = Boolean(options?.managedAccount)
   if (errorMessage) {
+    const authExpired = isAuthFailureError(errorMessage)
     return {
       id,
       name: label,
       status: 'error',
+      ...(authExpired ? { authExpired: true } : {}),
       planType: null,
-      error: errorMessage,
+      error: authExpired ? formatAuthFailureMessage(id, managedAccount) : errorMessage,
       compactText: `${label} !`,
-      shortSummary: `${label} 오류`,
+      shortSummary: authExpired ? `${label} 인증 만료` : `${label} 오류`,
       tone: 'warning',
       meters: []
     }
@@ -318,12 +454,40 @@ export function buildOrcaProviderSnapshot(
   const percents = [sRem, wRem, mRem].filter((v): v is number => v !== null)
 
   if (!provider || (provider.status !== 'ok' && percents.length === 0)) {
+    const rawError = provider?.error ?? null
+    if (isAuthFailureError(rawError)) {
+      return {
+        id,
+        name: label,
+        status: 'error',
+        authExpired: true,
+        planType: provider?.planType ?? null,
+        error: formatAuthFailureMessage(id, managedAccount),
+        compactText: `${label} !`,
+        shortSummary: `${label} 인증 만료`,
+        tone: 'warning',
+        meters: []
+      }
+    }
+    if (provider?.status === 'error') {
+      return {
+        id,
+        name: label,
+        status: 'error',
+        planType: provider.planType ?? null,
+        error: rawError ?? '사용 한도를 불러올 수 없습니다.',
+        compactText: `${label} !`,
+        shortSummary: `${label} 오류`,
+        tone: 'warning',
+        meters: []
+      }
+    }
     return {
       id,
       name: label,
       status: 'unavailable',
       planType: provider?.planType ?? null,
-      error: provider?.error ?? '구독 플랜 미연결',
+      error: rawError ?? '구독 플랜 미연결',
       compactText: `${label} -`,
       shortSummary: `${label} -`,
       tone: 'neutral',
@@ -331,13 +495,16 @@ export function buildOrcaProviderSnapshot(
     }
   }
 
+  const nowMs = (options?.now ?? new Date()).getTime()
   const meters: UsageMeter[] = []
   if (sRem !== null) {
     meters.push({
       label: '5시간 한도',
       remainingPercent: sRem,
       tone: pickMeterTone(sRem),
-      resetText: provider.session?.resetDescription ?? null
+      resetText:
+        provider.session?.resetDescription ??
+        formatResetFromEpoch(provider.session?.resetsAt, nowMs)
     })
   }
   if (wRem !== null) {
@@ -345,7 +512,9 @@ export function buildOrcaProviderSnapshot(
       label: '주간 한도',
       remainingPercent: wRem,
       tone: pickMeterTone(wRem),
-      resetText: provider.weekly?.resetDescription ?? null
+      resetText:
+        provider.weekly?.resetDescription ??
+        formatResetFromEpoch(provider.weekly?.resetsAt, nowMs)
     })
   }
   if (mRem !== null) {
@@ -353,7 +522,9 @@ export function buildOrcaProviderSnapshot(
       label: '월간 한도',
       remainingPercent: mRem,
       tone: pickMeterTone(mRem),
-      resetText: provider.monthly?.resetDescription ?? null
+      resetText:
+        provider.monthly?.resetDescription ??
+        formatResetFromEpoch(provider.monthly?.resetsAt, nowMs)
     })
   }
 

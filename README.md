@@ -53,6 +53,7 @@ orca plugin install /path/to/orca-usage-statusbar --approve <fingerprint>
 
 - **Antigravity (`agy`)**: `agy -p /usage --output-format json --print-timeout 20s` 를 실행해 모델 그룹별 `remaining_fraction` 과 `reset_time` 을 파싱합니다.
 - **Codex / Claude**: `orca account list --json` 의 `rateLimits` 에서 `usedPercent` 를 읽어 남은 한도(`100 - usedPercent`)로 변환합니다.
+- **Codex 401 자동 복구 (Fallback)**: 시스템 기본 Codex 계정의 Orca 조회가 `401 Unauthorized` 등으로 실패하면 로컬 `codex app-server --stdio` (`account/rateLimits/read`)로 자동 폴백하여 토큰 갱신 및 실시간 한도를 복구합니다. 리프레시 토큰 자체가 만료된 경우에는 카드에 `인증 만료` 상태와 재로그인 안내(`codex logout && codex login`)를 표시합니다.
 
 ## Development
 

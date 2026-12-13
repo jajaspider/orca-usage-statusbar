@@ -88,3 +88,51 @@ test('renders AGY, Codex, and Claude cards with progress meters and refresh butt
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('renders auth expired badge and guidance when Codex returns 401 Unauthorized', async () => {
+  const now = new Date('2026-12-13T15:00:00Z')
+  const snapshot = buildUsageSnapshot(
+    buildOrcaProviderSnapshot(
+      'codex',
+      'Codex',
+      {
+        status: 'error',
+        error: 'GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized'
+      },
+      null,
+      { managedAccount: false, now }
+    ),
+    buildOrcaProviderSnapshot(
+      'claude',
+      'Claude',
+      { status: 'unavailable', error: 'No subscription plan' },
+      null
+    ),
+    buildAgySnapshot(
+      {
+        command: {
+          data: {
+            groups: [{ name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 0.9 }] }]
+          }
+        }
+      },
+      null,
+      now
+    ),
+    now
+  )
+
+  const host = mockHost({
+    requests: {
+      'usage.get': { snapshot, webView: null },
+      'usage.refresh': { snapshot, webView: null }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: /인증 만료/ }))
+  assert.ok(view.find({ text: /codex logout && codex login/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
